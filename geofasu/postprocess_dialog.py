@@ -123,6 +123,7 @@ class PostProcessDialog(QDialog, FORM_CLASS):
         self.check_process_csdbe.toggled.connect(self.on_csdbe_option_changed)
 
         self.excel_rows = []
+        self.expected_psu_folders = {}
         self.validated_path = ""
         self.output_path = ""
         self.csdbe_data_path = ""
@@ -1207,6 +1208,7 @@ class PostProcessDialog(QDialog, FORM_CLASS):
 
     def _reset_after_input_change(self):
         self.excel_rows.clear()
+        self.expected_psu_folders.clear()
         self.expected_csdbe_names.clear()
         self.detected_gpkg_files.clear()
         self.text_detected_gpkg.clear()
@@ -1303,6 +1305,7 @@ class PostProcessDialog(QDialog, FORM_CLASS):
 
             sheets = ["Sample SSU", "Replacement SSU"]
             self.excel_rows.clear()
+            self.expected_psu_folders.clear()
 
             year_value = None
             round_value = None
@@ -1332,7 +1335,26 @@ class PostProcessDialog(QDialog, FORM_CLASS):
                         year_value = int(row[2])
                         province_name = row[5]
 
-            wb.close()
+            try:
+                if "Sample PSU" not in wb.sheetnames:
+                    raise ValueError("Sheet 'Sample PSU' not found.")
+                for row in wb["Sample PSU"].iter_rows(min_row=2, max_col=6, values_only=True):
+                    if row[0] in (None, ""):
+                        continue
+                    geoid = str(row[0]).strip()
+                    if geoid.endswith(".0") and geoid[:-2].isdigit():
+                        geoid = geoid[:-2]
+                    geoid = geoid.zfill(14)
+                    if not re.fullmatch(r"\d{14,20}", geoid):
+                        raise ValueError(f"Invalid Sample PSU GEOID: {row[0]!r}")
+                    psu = int(row[5])
+                    if geoid in self.expected_psu_folders and self.expected_psu_folders[geoid] != psu:
+                        raise ValueError(f"Conflicting PSU numbers for GEOID {geoid}")
+                    self.expected_psu_folders[geoid] = psu
+                if not self.expected_psu_folders:
+                    raise ValueError("No GEOIDs found in Sample PSU.")
+            finally:
+                wb.close()
 
             if year_value is None or round_value is None:
                 raise Exception("Cannot determine Year/Round from Excel.")
@@ -1442,38 +1464,46 @@ class PostProcessDialog(QDialog, FORM_CLASS):
             )
             return
 
-        # Support both legacy PSU folders and GEOID-named QField packages.
-        # Only selected SSU datasets are eligible; never merge references,
-        # basemaps, SQLite sidecars or previous consolidation outputs.
-        for root_folder, directories, filenames in os.walk(geopackage_root):
-            directories[:] = [
-                name for name in directories
-                if name.casefold() not in {"reference", "basemap", "resources", ".geofasu_cache"}
-            ]
-            for fname in filenames:
+        if not self.expected_psu_folders:
+            self.text_detected_gpkg.setPlainText("Read the SSU List to detect expected GEOID folders.")
+            return
+
+        missing = []
+        ambiguous = []
+        for geoid, psu in sorted(self.expected_psu_folders.items()):
+            folder = os.path.join(geopackage_root, geoid)
+            if not os.path.isdir(folder):
+                missing.append(f"{geoid} (PSU {psu}): folder missing")
+                continue
+            matches = []
+            for fname in os.listdir(folder):
                 lower = fname.casefold()
-                if not lower.endswith(".gpkg"):
-                    continue
-                if "_lfs_" not in lower or "_selected_ssu_" not in lower:
-                    continue
-                if not lower.rsplit("_psu_", 1)[-1][:-5].isdigit():
-                    continue
-                self.detected_gpkg_files.append(os.path.join(root_folder, fname))
+                path = os.path.join(folder, fname)
+                if (os.path.isfile(path) and "_lfs_" in lower
+                        and "_selected_ssu_" in lower
+                        and lower.endswith(f"_psu_{psu}.gpkg")):
+                    matches.append(path)
+            if len(matches) == 1:
+                self.detected_gpkg_files.append(matches[0])
+            elif not matches:
+                missing.append(f"{geoid} (PSU {psu}): GeoPackage missing")
+            else:
+                ambiguous.append(f"{geoid} (PSU {psu}): multiple matching GeoPackages")
 
         self.detected_gpkg_files.sort(key=str.casefold)
-        if self.detected_gpkg_files:
-            lines = [
-                f"GeoPackage folder: {geopackage_root}",
-                f"Detected: {len(self.detected_gpkg_files)}",
-                "",
-                *self.detected_gpkg_files,
-            ]
-        else:
-            lines = [
-                "No qualifying LFS Selected SSU GeoPackages detected.",
-                "",
-                f"Folder searched: {geopackage_root}",
-            ]
+        lines = [
+            f"GeoPackage folder: {geopackage_root}",
+            f"Expected: {len(self.expected_psu_folders)}",
+            f"Detected: {len(self.detected_gpkg_files)}",
+            f"Missing: {len(missing)}",
+            f"Ambiguous: {len(ambiguous)}",
+            "",
+            *self.detected_gpkg_files,
+        ]
+        if missing:
+            lines.extend(["", "Missing expected packages:", *missing])
+        if ambiguous:
+            lines.extend(["", "Ambiguous packages (excluded):", *ambiguous])
         self.text_detected_gpkg.setPlainText("\n".join(lines))
 
     def _show_initial_csdbe_summary(self):
