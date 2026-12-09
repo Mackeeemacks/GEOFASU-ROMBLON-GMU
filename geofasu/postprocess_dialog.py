@@ -1429,21 +1429,34 @@ class PostProcessDialog(QDialog, FORM_CLASS):
             self.text_detected_gpkg.clear()
             return
 
-        geopackage_root = os.path.join(validated_path, "GEOPACKAGES")
+        # Accept either FIELD VALIDATION OUTPUT or GEOPACKAGES itself.
+        validated_path = os.path.normpath(validated_path)
+        geopackage_root = (
+            validated_path
+            if os.path.basename(validated_path).casefold() == "geopackages"
+            else os.path.join(validated_path, "GEOPACKAGES")
+        )
         if not os.path.isdir(geopackage_root):
             self.text_detected_gpkg.setPlainText(
                 "GEOPACKAGES folder not found:\n" + geopackage_root
             )
             return
 
-        for root_folder, _, filenames in os.walk(geopackage_root):
+        # Support both legacy PSU folders and GEOID-named QField packages.
+        # Only selected SSU datasets are eligible; never merge references,
+        # basemaps, SQLite sidecars or previous consolidation outputs.
+        for root_folder, directories, filenames in os.walk(geopackage_root):
+            directories[:] = [
+                name for name in directories
+                if name.casefold() not in {"reference", "basemap", "resources", ".geofasu_cache"}
+            ]
             for fname in filenames:
                 lower = fname.casefold()
                 if not lower.endswith(".gpkg"):
                     continue
-                if "_lfs_" not in lower:
+                if "_lfs_" not in lower or "_selected_ssu_" not in lower:
                     continue
-                if any(x in lower for x in ("_bgy", "_img_clipped")):
+                if not lower.rsplit("_psu_", 1)[-1][:-5].isdigit():
                     continue
                 self.detected_gpkg_files.append(os.path.join(root_folder, fname))
 
@@ -1457,7 +1470,7 @@ class PostProcessDialog(QDialog, FORM_CLASS):
             ]
         else:
             lines = [
-                "No qualifying LFS GeoPackages detected.",
+                "No qualifying LFS Selected SSU GeoPackages detected.",
                 "",
                 f"Folder searched: {geopackage_root}",
             ]
